@@ -1,28 +1,56 @@
+import json
+
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.types import interrupt
 
 from agent.llm import get_llm
-from agent.schemas import ClarityCheck
-from agent.state import AgentState
+from agent.schemas import ClarityCheck, TitleList
+from agent.state import AgentState, SearchPlan
+from agent.tools import search_jobs
+
+MIN_POSTINGS = 30  # below this, we try to broaden the search
+MAX_BROADEN = 2  # the assignment's retry limit
+MAX_PAGES_PER_TITLE = 5  # 5 pages x 50 = at most 250 postings per title
 
 CLARITY_SYSTEM_PROMPT = """You review hiring requests for a job market research tool.
 
-A request is CLEAR if:
-- the role maps to one recognisable job family (e.g. "Data Analyst", "Java Developer"), and
-- the location is specific enough to search (e.g. a city).
+Classify the request with issue_type:
+- "generic_role": the role is generic and could mean very different jobs
+  (e.g. "Engineer" could be software, civil or mechanical).
+- "ambiguous_location": the location could mean several places or scopes
+  (e.g. "Texas" could mean the whole state or one city, or a place name is shared
+  by several regions).
+- "missing_input": the role or the location is empty.
+- "none": everything else. This includes roles that are rare, niche or unusual for the
+  location (for example "Underwater Welder" in an inland city). Whether such jobs
+  exist is something the search will find out. Never question whether a role suits a
+  location, and never suggest a different location.
 
-A request is UNCLEAR if:
-- the role is generic and could mean very different jobs (e.g. "Engineer" could be software,
-  civil or mechanical), or
-- the location is ambiguous (e.g. "Texas" could mean the whole state or one city,
-  or a place name is shared by several regions).
-
-If the request is unclear, write 1 to 3 short, specific questions that would resolve it.
+If issue_type is not "none", write 1 to 3 short, specific questions that would resolve it.
 Do not ask about details that were already provided.
-Do not ask about optional details such as seniority unless the role is unusable without it.
-If the request is clear, return an empty list of questions."""
+Do not ask about optional details such as seniority.
+If issue_type is "none", return an empty list of questions."""
+
+PLAN_SYSTEM_PROMPT = """You turn a hiring request into a job search plan.
+Use the user's clarifying answers to resolve any ambiguity in the role or location.
+
+Fields:
+- title_variants: 2 to 4 realistic job titles employers use for this role. Put the main title first.
+- where: the most specific location the user gave (a city if known).
+- country: two-letter lowercase country code for the search (e.g. "in" India, "us" United States, "gb" United Kingdom).
+- max_days_old: 30
+- target_postings: 200"""
+
+FETCH_SYSTEM_PROMPT = """You collect job postings using the search_jobs tool.
+Call search_jobs once for each title variant in the search plan. Use the plan's
+location and country. Do not write a text answer; only call the tool."""
+
+BROADEN_SYSTEM_PROMPT = """A job search returned too few postings. Suggest 2 to 3 broader
+or closely related job titles that employers use for similar work.
+Do not repeat any title that was already searched."""
 
 
+# ---------------------------------------------------------------- step 1
 def intake(state: AgentState) -> dict:
     """Step 1: clean the request and initialise counters."""
     role = state["role"].strip()
@@ -35,8 +63,9 @@ def intake(state: AgentState) -> dict:
     }
 
 
+# ---------------------------------------------------------------- step 2
 def check_clarity(state: AgentState) -> dict:
-    """Step 2a: ask the LLM whether the request is clear. Fills clarifying_questions."""
+    """Step 2a: ask the LLM whether the request is clear."""
     llm = get_llm().with_structured_output(ClarityCheck)
     request_text = (
         f"Role: {state['role']}\n"
@@ -49,15 +78,13 @@ def check_clarity(state: AgentState) -> dict:
             [SystemMessage(content=CLARITY_SYSTEM_PROMPT), HumanMessage(content=request_text)]
         )
     except Exception as exc:
-        # Never crash the run. Record the failure and continue with the request as given.
-        # (Only the error type is stored: messages can contain URLs or keys.)
         return {
             "clarifying_questions": [],
             "errors": [f"clarity check failed: {type(exc).__name__}"],
             "run_notes": ["Clarity check failed; assumed the request is clear."],
         }
 
-    if check.is_clear:
+    if check.issue_type == "none":
         return {
             "clarifying_questions": [],
             "run_notes": [f"Request judged clear: {check.reason}"],
@@ -76,7 +103,7 @@ def check_clarity(state: AgentState) -> dict:
 
 
 def route_after_clarity(state: AgentState) -> str:
-    """Decision #1 of the assignment: ask the user, or go straight to planning."""
+    """Decision #1: ask the user, or go straight to planning."""
     if state.get("clarifying_questions"):
         return "ask_user"
     return "plan_search"
@@ -94,6 +121,189 @@ def ask_user(state: AgentState) -> dict:
     }
 
 
+# ---------------------------------------------------------------- step 3
 def plan_search(state: AgentState) -> dict:
-    """Placeholder. The real planning step comes in the next lesson."""
-    return {"run_notes": ["plan_search reached (placeholder)."]}
+    """Step 3a: turn the request and the user's answers into a SearchPlan."""
+    lines = [f"Role: {state['role']}", f"Location: {state['location']}"]
+    if state.get("seniority"):
+        lines.append(f"Seniority: {state['seniority']}")
+    if state.get("work_mode"):
+        lines.append(f"Work mode: {state['work_mode']}")
+    for question, answer in (state.get("clarifying_answers") or {}).items():
+        lines.append(f"Clarifying question: {question}\nUser's answer: {answer}")
+
+    try:
+        plan = get_llm().with_structured_output(SearchPlan).invoke(
+            [SystemMessage(content=PLAN_SYSTEM_PROMPT), HumanMessage(content="\n".join(lines))]
+        )
+        notes = ["Search plan created by the LLM."]
+        errors = []
+    except Exception as exc:
+        plan = SearchPlan(title_variants=[state["role"]], where=state["location"], country="in")
+        notes = ["Planning failed; assumed the plain request and country 'in' (India)."]
+        errors = [f"plan_search failed: {type(exc).__name__}"]
+
+    # Clean up whatever the model returned instead of trusting it blindly.
+    titles = [t.strip() for t in plan.title_variants if t.strip()][:4] or [state["role"]]
+    clean = {
+        "title_variants": titles,
+        "where": plan.where.strip() or state["location"],
+        "country": (plan.country.strip().lower() or "in")[:2],
+        "max_days_old": min(max(plan.max_days_old, 7), 180),
+        "target_postings": 200,
+    }
+    notes.append(
+        f"Plan: titles={clean['title_variants']}, where='{clean['where']}', "
+        f"country='{clean['country']}', last {clean['max_days_old']} days."
+    )
+    return {"search_plan": clean, "run_notes": notes, "errors": errors}
+
+
+def _norm(text) -> str:
+    return " ".join((text or "").lower().split())
+
+
+def dedupe(postings: list[dict]) -> list[dict]:
+    """Remove duplicates by posting id, and by (title, company, location)."""
+    seen_ids, seen_keys, unique = set(), set(), []
+    for p in postings:
+        key = (_norm(p.get("title")), _norm(p.get("company")), _norm(p.get("location")))
+        if (p.get("id") and p["id"] in seen_ids) or key in seen_keys:
+            continue
+        if p.get("id"):
+            seen_ids.add(p["id"])
+        seen_keys.add(key)
+        unique.append(p)
+    return unique
+
+def fetch_postings(state: AgentState) -> dict:
+    """Step 3b: the model chooses tool arguments; our code runs and paginates."""
+    plan = state["search_plan"]
+    notes, errors = [], []
+
+    # 1. The model decides how to call the tool (one call per title variant).
+    calls = []
+    try:
+        ai_msg = get_llm().bind_tools([search_jobs]).invoke(
+            [
+                SystemMessage(content=FETCH_SYSTEM_PROMPT),
+                HumanMessage(content=json.dumps(plan)),
+            ]
+        )
+        for call in ai_msg.tool_calls:
+            if call["name"] == "search_jobs":
+                args = call["args"]
+                calls.append(
+                    {
+                        "what": args.get("what") or plan["title_variants"][0],
+                        "where": args.get("where") or plan["where"],
+                        "country": (args.get("country") or plan["country"]).lower(),
+                    }
+                )
+    except Exception as exc:
+        errors.append(f"fetch planning failed: {type(exc).__name__}")
+
+    if not calls:
+        calls = [
+            {"what": t, "where": plan["where"], "country": plan["country"]}
+            for t in plan["title_variants"]
+        ]
+        notes.append("Model made no usable tool calls; used the search plan directly.")
+
+    # 2. Our code runs the tool, page by page. The date window comes from the
+    #    plan (not the model) so that broadening is reliable.
+    per_title_target = max(50, plan["target_postings"] // len(calls))
+    fetched = []
+    api_failures = 0
+    for args in calls:
+        collected = 0
+        for page in range(1, MAX_PAGES_PER_TITLE + 1):
+            try:
+                result = search_jobs.invoke(
+                    {**args, "max_days_old": plan["max_days_old"], "page": page}
+                )
+            except Exception as exc:
+                errors.append(f"search_jobs call invalid: {type(exc).__name__}")
+                break
+            if result.get("error"):
+                api_failures += 1
+                errors.append(f"search_jobs failed on page {page}: {result['error']}")
+                break
+            jobs = result["jobs"]
+            fetched.extend(jobs)
+            collected += len(jobs)
+            if not jobs or collected >= per_title_target or collected >= result["total_count"]:
+                break
+
+    if api_failures and not fetched:
+        notes.append(
+            f"All search calls failed in this pass ({api_failures} API error(s)); the empty "
+            "result reflects an API problem, not a lack of postings."
+        )
+
+    # 3. Merge with anything already fetched (matters on retries) and dedupe.
+    merged = dedupe((state.get("postings") or []) + fetched)
+    notes.append(
+        f"Fetched {len(fetched)} postings in this pass; "
+        f"{len(merged)} unique postings in total after removing duplicates."
+    )
+    return {"postings": merged, "run_notes": notes, "errors": errors}
+
+
+def route_after_fetch(state: AgentState) -> str:
+    """Decision #2: enough postings? If not, broaden (at most twice)."""
+    enough = len(state.get("postings", [])) >= MIN_POSTINGS
+    if not enough and state.get("broaden_attempts", 0) < MAX_BROADEN:
+        return "broaden_search"
+    return "analyse"
+
+
+def broaden_search(state: AgentState) -> dict:
+    """Widen the search: first the date window, then also the job titles."""
+    attempt = state.get("broaden_attempts", 0) + 1
+    plan = dict(state["search_plan"])
+    notes, errors = [], []
+
+    if attempt == 1:
+        plan["max_days_old"] = 90
+        notes.append("Too few postings. Broadening (attempt 1): date window widened to 90 days.")
+    else:
+        plan["max_days_old"] = 180
+        notes.append("Still too few postings. Broadening (attempt 2): window 180 days, more titles.")
+        try:
+            result = get_llm().with_structured_output(TitleList).invoke(
+                [
+                    SystemMessage(content=BROADEN_SYSTEM_PROMPT),
+                    HumanMessage(
+                        content=f"Role: {state['role']}\n"
+                        f"Titles already searched: {plan['title_variants']}"
+                    ),
+                ]
+            )
+            existing = {t.lower() for t in plan["title_variants"]}
+            extra = [t.strip() for t in result.titles if t.strip() and t.lower() not in existing]
+            plan["title_variants"] = plan["title_variants"] + extra[:3]
+            notes.append(f"Added related titles: {extra[:3]}")
+        except Exception as exc:
+            errors.append(f"broaden titles failed: {type(exc).__name__}")
+
+    return {
+        "search_plan": plan,
+        "broaden_attempts": attempt,
+        "run_notes": notes,
+        "errors": errors,
+    }
+
+
+def analyse(state: AgentState) -> dict:
+    """Placeholder for Step 4. For now it only records how many postings we have."""
+    n = len(state.get("postings", []))
+    if n < MIN_POSTINGS:
+        note = (
+            f"Only {n} postings found (wanted at least {MIN_POSTINGS}) after "
+            f"{state.get('broaden_attempts', 0)} broadening attempt(s); "
+            "continuing with what was found."
+        )
+    else:
+        note = f"Proceeding to analysis with {n} postings."
+    return {"run_notes": [note]}
