@@ -86,6 +86,16 @@ def test_narrative_check():
     assert narrative_problem(comma_form, allowed) is None
     one_sentence = BriefNarrative(summary="62 postings were found.", outlook_reason="Demand is high.")
     assert narrative_problem(one_sentence, allowed) is not None
+    raw_name = BriefNarrative(
+        summary="62 postings were found. Demand is high.",
+        outlook_reason="Hard to fill because there are 62 matching_postings_per_30_days.",
+    )
+    assert narrative_problem(raw_name, allowed) == "the text contains a raw field name"
+    spoken_name = BriefNarrative(
+        summary="62 postings were found. The share stating pay percent is 62.",
+        outlook_reason="Demand is high.",
+    )
+    assert narrative_problem(spoken_name, allowed) == "the text contains a raw field name"
 
 
 def test_insights():

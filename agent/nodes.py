@@ -36,6 +36,7 @@ Classify the request with issue_type:
 
 If issue_type is not "none", write 1 to 3 short, specific questions that would resolve it.
 Do not ask about details that were already provided.
+Ask one question per unclear item. If only the role is unclear, ask exactly one question.
 Do not ask about optional details such as seniority.
 If issue_type is "none", return an empty list of questions."""
 
@@ -418,6 +419,15 @@ def analyse(state: AgentState) -> dict:
                 if str(item.id) in valid_ids:  # ignore ids the model made up
                     extractions[str(item.id)] = {"relevant": True, "skills": item.skills}
 
+    # A title match always counts as relevant, even if the model returned nothing for that
+    # posting; such postings just have no skills read.
+    missing = 0
+    for p in matching:
+        pid = str(p.get("id"))
+        if pid not in extractions:
+            extractions[pid] = {"relevant": True, "skills": []}
+            missing += 1
+
     stats = compute_stats(postings, extractions, country)
     c = stats["counts"]
     notes.append(
@@ -427,10 +437,11 @@ def analyse(state: AgentState) -> dict:
         f"fetched but are not counted as relevant. Skills were extracted from the matches "
         f"in {len(batches)} batch(es)."
     )
-    if failed_batches or c["unanalysed"]:
+    if missing:
         notes.append(
-            f"{c['unanalysed']} matching posting(s) were left out of the analysis "
-            f"({failed_batches} batch(es) failed after {EXTRACT_ATTEMPTS} attempts)."
+            f"Skills could not be read for {missing} of {len(matching)} matching posting(s) "
+            f"({failed_batches} batch(es) failed after {EXTRACT_ATTEMPTS} attempts; "
+            "otherwise the model left them out). They still count as relevant."
         )
     if stats["status"] == "ok":
         comp = stats["compensation"]

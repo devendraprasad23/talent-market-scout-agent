@@ -23,6 +23,19 @@ COMPETITIVE_MIN = 30
 VERY_HIGH_DEMAND = 100
 MIN_PAY_FOR_BAND = 3
 MIN_SKILL_POSTINGS = 2
+CAP_SHARE = 0.9  # fetching at least this share of the target means the search hit its limit
+
+# Phrases that appear when the model reads field names out loud.
+BANNED_PHRASES = [
+    "share stating pay",
+    "salary per year middle",
+    "middle range low",
+    "middle range high",
+    "hiring outlook label",
+    "median age days",
+    "window days",
+    "pay percent",
+]
 
 _ORDER = ["Low", "Medium", "High"]
 
@@ -33,9 +46,19 @@ Use ONLY the facts provided. Copy numbers exactly as given. Never round, convert
 (for example to lakh or thousands), estimate, or add a number that is not in the facts.
 Do not mention anything the facts do not cover (for example how many candidates exist).
 
-summary: 2 to 3 sentences about the market for this role and location.
-outlook_reason: exactly one sentence explaining the given hiring_outlook_label. It must
-quote at least one number from the facts (for example matching_postings_per_30_days)."""
+summary: 2 to 3 sentences about the market for this role and location. Write in plain
+English and never write field names. Write percentages like "8%" and pay like "USD 122,400
+to 192,800 per year". Mention only the number of relevant postings, the number of distinct
+employers, how many postings state pay, and the pay range.
+
+outlook_reason: exactly one sentence explaining the given hiring_outlook_label. Use only
+the number of matching postings per 30 days and the number of distinct employers, written
+as plain English (for example "178 matching postings per 30 days"). Never write field
+names or words joined with underscores. Do not mention any other measure (such as posting
+age). Meaning of the labels:
+- Favourable: modest demand, little competition for talent.
+- Competitive: many employers hiring for the same profile.
+- Hard to fill: very high demand, or very few postings."""
 
 
 def confidence_for(n: int, cap: str = "High") -> str:
@@ -268,9 +291,10 @@ def fallback_reason(label: str, stats: dict, window: int = 30) -> str:
     n = stats["counts"]["relevant"]
     monthly = round(n * 30 / max(window, 1))
     if monthly < THIN_MARKET:
+        found = "No matching postings were" if n == 0 else f"Only {n} matching postings were"
         return (
-            f"Only {n} matching postings were found over {window} days (about {monthly} per "
-            "30 days), which suggests a scarce or niche role; the evidence is thin."
+            f"{found} found over {window} days (about {monthly} per 30 days), which suggests "
+            "a scarce or niche role or little hiring activity; the evidence is thin."
         )
     employers = stats["demand"]["distinct_employers"]
     base = (
@@ -293,9 +317,12 @@ def _numbers(text: str) -> set:
 
 def narrative_problem(narr: BriefNarrative, allowed: set):
     """Return a description of what is wrong with the LLM text, or None if it is fine."""
-    extra = _numbers(narr.summary + " " + narr.outlook_reason) - allowed
+    text = narr.summary + " " + narr.outlook_reason
+    extra = _numbers(text) - allowed
     if extra:
         return f"numbers not found in the facts: {sorted(extra)}"
+    if "_" in text or any(p in text.lower() for p in BANNED_PHRASES):
+        return "the text contains a raw field name"
     sentences = [s for s in re.split(r"(?<=[.!?])\s+", narr.summary.strip()) if s]
     if not 2 <= len(sentences) <= 3:
         return "the summary is not 2 to 3 sentences"
@@ -309,9 +336,11 @@ def build_brief(state: dict, llm):
     stats = state["merged_analysis"]
     plan = state.get("search_plan", {})
     window = plan.get("max_days_old", 30)
+    target = plan.get("target_postings", 200)
     title = (plan.get("title_variants") or [state["role"]])[0]
     loc = plan.get("where") or state["location"]
     label = decide_outlook(stats, window)
+    capped = stats["counts"]["fetched"] >= CAP_SHARE * target
 
     insights = build_insights(stats, window)
     recs = build_recommendations(stats, title)
@@ -321,8 +350,11 @@ def build_brief(state: dict, llm):
     summary = fallback_summary(state, stats, title, window, loc)
     reason = fallback_reason(label, stats, window)
 
+    # With no matching postings there is nothing for the LLM to describe,
+    # so the fixed wording is used and no LLM call is made.
+    use_llm = stats["status"] == "ok"
     problem = "no attempt was made"
-    for _ in range(2):
+    for _ in range(2 if use_llm else 0):
         try:
             narr = llm.with_structured_output(BriefNarrative).invoke(
                 [
@@ -341,7 +373,12 @@ def build_brief(state: dict, llm):
             summary, reason = narr.summary.strip(), narr.outlook_reason.strip()
             break
 
-    if problem is None:
+    if not use_llm:
+        narrative_note = (
+            "No matching postings were found, so the summary and outlook reason use fixed "
+            "wording and no LLM text."
+        )
+    elif problem is None:
         narrative_note = (
             "The summary and outlook reason were written by the LLM and checked: every number "
             "in them appears in the computed statistics."
@@ -353,21 +390,38 @@ def build_brief(state: dict, llm):
         )
 
     c = stats["counts"]
+    cap_note = []
+    if capped:
+        summary = (
+            f"{summary} The search stopped at about {target} postings, so these counts are "
+            "lower bounds on the true market size."
+        )
+        cap_note = [
+            f"The search is limited to about {target} postings ({c['fetched']} were fetched), "
+            "so counts of postings and employers are lower bounds and the true market is "
+            "likely larger."
+        ]
+
     questions = [
         QuestionAnswer(question=q, answer=a)
         for q, a in (state.get("clarifying_answers") or {}).items()
     ]
-    notes = list(state.get("run_notes", [])) + [
-        narrative_note,
-        f"Hiring outlook is a rule-based estimate from matching postings per 30 days "
-        f"(under {THIN_MARKET}: Hard to fill; {THIN_MARKET} to {COMPETITIVE_MIN - 1}: Favourable; "
-        f"{COMPETITIVE_MIN} to {VERY_HIGH_DEMAND - 1}: Competitive; {VERY_HIGH_DEMAND} or more: "
-        "Hard to fill). No talent-supply data was used.",
-        f"Confidence tags: High means {HIGH_MIN} or more postings behind the insight, Medium "
-        f"{MEDIUM_MIN} to {HIGH_MIN - 1}, Low fewer than {MEDIUM_MIN}. Skill insights are "
-        "capped at Medium.",
-        "All postings come from Adzuna and cover only part of the market.",
-    ]
+    notes = (
+        list(state.get("run_notes", []))
+        + [narrative_note]
+        + cap_note
+        + [
+            f"Hiring outlook is a rule-based estimate from matching postings per 30 days "
+            f"(under {THIN_MARKET}: Hard to fill; {THIN_MARKET} to {COMPETITIVE_MIN - 1}: "
+            f"Favourable; {COMPETITIVE_MIN} to {VERY_HIGH_DEMAND - 1}: Competitive; "
+            f"{VERY_HIGH_DEMAND} or more: Hard to fill). No talent-supply data was used.",
+            f"Confidence tags: High means {HIGH_MIN} or more postings behind the insight, Medium "
+            f"{MEDIUM_MIN} to {HIGH_MIN - 1}, Low fewer than {MEDIUM_MIN}. Skill insights are "
+            "capped at Medium.",
+            "The same job posted in several cities counts once per city. "
+            "All postings come from Adzuna and cover only part of the market.",
+        ]
+    )
     brief = MarketBrief(
         role=title,
         location=loc,
@@ -383,7 +437,7 @@ def build_brief(state: dict, llm):
             notes=notes,
         ),
     )
-    return brief, [narrative_note]
+    return brief, [narrative_note] + cap_note
 
 
 def render_markdown(brief: MarketBrief) -> str:
