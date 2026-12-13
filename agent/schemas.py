@@ -30,3 +30,22 @@ class TitleList(BaseModel):
         description="2 to 3 broader or closely related job titles that employers "
         "use for similar work."
     )
+class PostingExtraction(BaseModel):
+    """Facts read from ONE posting. Use only the text provided."""
+
+    id: str = Field(description="The posting id, copied exactly from the input.")
+    relevant: bool = Field(
+        description="True only if the posting is for the target role or a searched "
+        "title variant doing substantially the same job."
+    )
+    skills: list[str] = Field(
+        default_factory=list,
+        description="Technical skills, tools, technologies and certifications that the "
+        "posting text explicitly names. Empty list if none are named.",
+    )
+
+
+class BatchExtraction(BaseModel):
+    """One item per posting in the batch."""
+
+    items: list[PostingExtraction]
