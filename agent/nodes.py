@@ -4,7 +4,7 @@ import time
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.types import interrupt
 
-from agent.analysis import compute_stats
+from agent.analysis import compute_stats, title_matches
 from agent.llm import get_llm
 from agent.schemas import BatchExtraction, ClarityCheck, TitleList
 from agent.state import AgentState, SearchPlan
@@ -339,10 +339,12 @@ def _extract_batch(extractor, target: str, batch: list[dict]):
 
 
 def analyse(state: AgentState) -> dict:
-    """Step 4: the LLM extracts facts batch by batch; Python does all the counting."""
+    """Step 4: Python decides relevance by title; the LLM extracts skills; Python counts."""
     postings = state.get("postings", [])
     plan = state.get("search_plan", {})
     country = plan.get("country", "in")
+    variants = plan.get("title_variants", [])
+    names = variants[:1]  # relevance is judged against the main title only
     notes, errors = [], []
     n = len(postings)
 
@@ -353,14 +355,22 @@ def analyse(state: AgentState) -> dict:
             "continuing with what was found."
         )
 
-    extractions, failed_batches, batches = {}, 0, []
-    if postings:
+    # Relevance is decided here, in Python, so the same postings give the same count.
+    extractions, matching = {}, []
+    for p in postings:
+        if title_matches(p.get("title"), names):
+            matching.append(p)
+        else:
+            extractions[str(p.get("id"))] = {"relevant": False, "skills": []}
+
+    failed_batches, batches = 0, []
+    if matching:
         target = (
-            f"{state['role']} (searched as: {', '.join(plan.get('title_variants', []))}); "
+            f"{state['role']} (searched as: {', '.join(variants)}); "
             f"location: {plan.get('where', state['location'])}"
         )
         extractor = get_llm().with_structured_output(BatchExtraction)
-        batches = [postings[i : i + BATCH_SIZE] for i in range(0, n, BATCH_SIZE)]
+        batches = [matching[i : i + BATCH_SIZE] for i in range(0, len(matching), BATCH_SIZE)]
         for number, batch in enumerate(batches, start=1):
             items, error = _extract_batch(extractor, target, batch)
             if error:
@@ -370,17 +380,21 @@ def analyse(state: AgentState) -> dict:
             valid_ids = {str(p.get("id")) for p in batch}
             for item in items:
                 if str(item.id) in valid_ids:  # ignore ids the model made up
-                    extractions[str(item.id)] = {"relevant": item.relevant, "skills": item.skills}
+                    extractions[str(item.id)] = {"relevant": True, "skills": item.skills}
 
     stats = compute_stats(postings, extractions, country)
     c = stats["counts"]
     notes.append(
-        f"Analysed {c['analysed']} of {c['fetched']} postings in {len(batches)} batch(es); "
-        f"{c['relevant']} judged relevant to the role."
+        
+        f"Relevance rule: a posting counts as relevant if its title contains all the words "
+        f"of the main searched title {names}. {c['relevant']} of {c['fetched']} postings "
+        f"matched. Postings found through the other title variants {variants[1:]} were "
+        f"fetched but are not counted as relevant. Skills were extracted from the matches "
+        f"in {len(batches)} batch(es)."
     )
     if failed_batches or c["unanalysed"]:
         notes.append(
-            f"{c['unanalysed']} posting(s) were left out of the analysis "
+            f"{c['unanalysed']} matching posting(s) were left out of the analysis "
             f"({failed_batches} batch(es) failed after {EXTRACT_ATTEMPTS} attempts)."
         )
     if stats["status"] == "ok":

@@ -1,4 +1,5 @@
 import statistics
+import re
 from collections import Counter
 from datetime import datetime, timezone
 
@@ -30,6 +31,23 @@ def canonical_skill(name: str) -> tuple[str, str]:
     cleaned = " ".join(str(name).strip().strip(".,;:()[]").split())
     display = ALIASES.get(cleaned.lower(), cleaned)
     return display.lower(), display
+STOPWORDS = {"a", "an", "and", "the", "of", "for", "in", "at", "to", "with"}
+
+
+def _tokens(text) -> set:
+    """Lowercase words of a title, with a simple plural fix (analysts -> analyst)."""
+    words = re.findall(r"[a-z0-9+#]+", str(text or "").lower())
+    return {w[:-1] if len(w) > 3 and w.endswith("s") else w for w in words if w not in STOPWORDS}
+
+
+def title_matches(title, names: list[str]) -> bool:
+    """True if the posting title contains every word of at least one searched title."""
+    title_tokens = _tokens(title)
+    for name in names:
+        wanted = _tokens(name)
+        if wanted and wanted <= title_tokens:
+            return True
+    return False
 
 
 def salary_midpoint(job: dict, country: str):

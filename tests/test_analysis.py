@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from agent.analysis import canonical_skill, compute_stats, salary_midpoint
+from agent.analysis import canonical_skill, compute_stats, salary_midpoint, title_matches
 
 
 def test_skill_variants_merge():
@@ -13,6 +13,16 @@ def test_salary_rules():
     assert salary_midpoint({"salary_min": None, "salary_max": None}, "in") == (None, "none")
     assert salary_midpoint({"salary_min": 600000, "salary_max": 800000, "salary_is_predicted": "1"}, "in")[1] == "predicted"
     assert salary_midpoint({"salary_min": 500, "salary_max": 700}, "in")[1] == "implausible"
+
+
+def test_title_matching():
+    names = ["Data Analyst", "Data Analytics Specialist"]
+    assert title_matches("Senior Data Analyst - Finance", names)
+    assert title_matches("Data Analysts", names)
+    assert title_matches("Data Analytics Specialist II", names)
+    assert not title_matches("Business Analyst", names)
+    assert not title_matches("Data Engineer", names)
+    assert not title_matches(None, names)
 
 
 def test_stats():
@@ -49,6 +59,7 @@ def test_empty_is_safe():
 if __name__ == "__main__":
     test_skill_variants_merge()
     test_salary_rules()
+    test_title_matching()
     test_stats()
     test_empty_is_safe()
     print("all analysis tests passed")
