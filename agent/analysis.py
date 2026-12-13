@@ -103,6 +103,7 @@ def compute_stats(postings: list[dict], extractions: dict, country: str, now=Non
         "median_age_days": round(statistics.median(ages), 1) if ages else None,
         "posted_last_7_days": sum(1 for a in ages if a <= 7),
         "posted_last_30_days": sum(1 for a in ages if a <= 30),
+        "distinct_employers": len(employers),
         "top_employers": [{"name": n, "postings": c} for n, c in employers.most_common(5)],
     }
 

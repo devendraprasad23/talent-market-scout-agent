@@ -29,12 +29,14 @@ class AgentState(TypedDict, total=False):
     clarifying_answers: dict[str, str]
 
     # Step 3: plan and fetch
-    search_plan: SearchPlan
+    search_plan: dict
     postings: list[dict]
-    broaden_attempts: int  # 0, 1, 2: the retry counter
+    broaden_attempts: int  # 0, 1, 2: the retry counter for thin results
+    last_fetch_api_failed: bool  # the last pass failed only because the API errored
+    api_retries: int  # retries of an unchanged search after API errors
 
     # Step 4: analysis
-    batch_analyses: Annotated[list[dict], operator.add]  # one result per batch
+    batch_analyses: Annotated[list[dict], operator.add]
     merged_analysis: dict
 
     # Step 5: final output

@@ -5,14 +5,20 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.types import interrupt
 
 from agent.analysis import compute_stats, title_matches
+from agent.brief import build_brief
 from agent.llm import get_llm
 from agent.schemas import BatchExtraction, ClarityCheck, TitleList
 from agent.state import AgentState, SearchPlan
 from agent.tools import search_jobs
 
 MIN_POSTINGS = 30  # below this, we try to broaden the search
-MAX_BROADEN = 2  # the assignment's retry limit
+MAX_BROADEN = 2  # the assignment's retry limit for thin results
+MAX_API_RETRIES = 2  # re-run an unchanged search that failed only because the API errored
 MAX_PAGES_PER_TITLE = 5  # 5 pages x 50 = at most 250 postings per title
+
+BATCH_SIZE = 25
+DESCRIPTION_CHARS = 600
+EXTRACT_ATTEMPTS = 3
 
 CLARITY_SYSTEM_PROMPT = """You review hiring requests for a job market research tool.
 
@@ -51,6 +57,20 @@ BROADEN_SYSTEM_PROMPT = """A job search returned too few postings. Suggest 2 to 
 or closely related job titles that employers use for similar work.
 Do not repeat any title that was already searched."""
 
+EXTRACT_SYSTEM_PROMPT = """You extract facts from job postings for a labour-market report.
+
+Return exactly one item per posting in the input.
+- id: copy the posting id exactly.
+- relevant: judge by the job title first. True if the title is the target role or one of the
+  searched title variants, allowing a seniority level, team or industry prefix or suffix
+  (e.g. "Senior X", "X - Finance"). False if the title names a different job family, even
+  when the description mentions similar tools or tasks.
+- skills: the technical skills, tools, technologies and certifications that the posting
+  text explicitly names. Use short standard names (e.g. "SQL", "Power BI", "PostgreSQL").
+  Ignore generic soft skills. Never add a skill that is not written in the text. If the
+  text names none, return an empty list.
+Use only the text provided. Do not use outside knowledge about the employer."""
+
 
 # ---------------------------------------------------------------- step 1
 def intake(state: AgentState) -> dict:
@@ -61,6 +81,8 @@ def intake(state: AgentState) -> dict:
         "role": role,
         "location": location,
         "broaden_attempts": 0,
+        "api_retries": 0,
+        "last_fetch_api_failed": False,
         "run_notes": [f"Request received: role='{role}', location='{location}'"],
     }
 
@@ -178,10 +200,15 @@ def dedupe(postings: list[dict]) -> list[dict]:
         unique.append(p)
     return unique
 
+
 def fetch_postings(state: AgentState) -> dict:
     """Step 3b: the model chooses tool arguments; our code runs and paginates."""
     plan = state["search_plan"]
     notes, errors = [], []
+
+    retries = state.get("api_retries", 0)
+    if retries:
+        time.sleep(10 * retries)  # give the API time to recover before trying again
 
     # 1. The model decides how to call the tool (one call per title variant).
     calls = []
@@ -237,11 +264,21 @@ def fetch_postings(state: AgentState) -> dict:
             if not jobs or collected >= per_title_target or collected >= result["total_count"]:
                 break
 
-    if api_failures and not fetched:
-        notes.append(
-            f"All search calls failed in this pass ({api_failures} API error(s)); the empty "
-            "result reflects an API problem, not a lack of postings."
-        )
+    # A pass where every call failed is an API problem, not a thin market.
+    all_failed = api_failures > 0 and not fetched
+    if all_failed:
+        if retries < MAX_API_RETRIES:
+            notes.append(
+                f"All search calls failed in this pass ({api_failures} API error(s)); "
+                f"retrying the same search without broadening "
+                f"(retry {retries + 1} of {MAX_API_RETRIES})."
+            )
+        else:
+            notes.append(
+                f"All search calls failed in this pass ({api_failures} API error(s)) and the "
+                f"{MAX_API_RETRIES} retries are used up; the empty result reflects an API "
+                "problem, not a lack of postings."
+            )
 
     # 3. Merge with anything already fetched (matters on retries) and dedupe.
     merged = dedupe((state.get("postings") or []) + fetched)
@@ -249,11 +286,20 @@ def fetch_postings(state: AgentState) -> dict:
         f"Fetched {len(fetched)} postings in this pass; "
         f"{len(merged)} unique postings in total after removing duplicates."
     )
-    return {"postings": merged, "run_notes": notes, "errors": errors}
+    return {
+        "postings": merged,
+        "last_fetch_api_failed": all_failed,
+        "api_retries": retries + 1 if all_failed else 0,
+        "run_notes": notes,
+        "errors": errors,
+    }
 
 
 def route_after_fetch(state: AgentState) -> str:
-    """Decision #2: enough postings? If not, broaden (at most twice)."""
+    """Decision #2: enough postings? If not, broaden (at most twice).
+    A pass that failed only because the API errored is retried unchanged."""
+    if state.get("last_fetch_api_failed") and state.get("api_retries", 0) <= MAX_API_RETRIES:
+        return "fetch_postings"
     enough = len(state.get("postings", [])) >= MIN_POSTINGS
     if not enough and state.get("broaden_attempts", 0) < MAX_BROADEN:
         return "broaden_search"
@@ -292,24 +338,14 @@ def broaden_search(state: AgentState) -> dict:
     return {
         "search_plan": plan,
         "broaden_attempts": attempt,
+        "api_retries": 0,
+        "last_fetch_api_failed": False,
         "run_notes": notes,
         "errors": errors,
     }
 
 
-BATCH_SIZE = 25
-DESCRIPTION_CHARS = 600
-EXTRACT_ATTEMPTS = 3
-
-EXTRACT_SYSTEM_PROMPT = """You extract facts from job postings for a labour-market report.
-
-- relevant: judge by the job title first. True if the title is the target role or one of the
-  searched title variants, allowing a seniority level, team or industry prefix or suffix
-  (e.g. "Senior X", "X - Finance"). False if the title names a different job family, even
-  when the description mentions similar tools or tasks. If the title is vague, decide from
-  the main duties in the description."""
-
-
+# ---------------------------------------------------------------- step 4
 def _extract_batch(extractor, target: str, batch: list[dict]):
     """Ask the model to extract facts for one batch. Retries; never raises."""
     payload = [
@@ -385,7 +421,6 @@ def analyse(state: AgentState) -> dict:
     stats = compute_stats(postings, extractions, country)
     c = stats["counts"]
     notes.append(
-        
         f"Relevance rule: a posting counts as relevant if its title contains all the words "
         f"of the main searched title {names}. {c['relevant']} of {c['fetched']} postings "
         f"matched. Postings found through the other title variants {variants[1:]} were "
@@ -411,3 +446,10 @@ def analyse(state: AgentState) -> dict:
             "so skill counts may undercount."
         )
     return {"merged_analysis": stats, "run_notes": notes, "errors": errors}
+
+
+# ---------------------------------------------------------------- step 5
+def write_brief(state: AgentState) -> dict:
+    """Step 5: Python builds the facts and the structure; the LLM only writes the wording."""
+    brief, notes = build_brief(state, get_llm())
+    return {"brief": brief.model_dump(), "run_notes": notes}

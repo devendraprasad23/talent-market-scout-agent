@@ -1,8 +1,12 @@
+import re
 import uuid
+from pathlib import Path
 
 from langgraph.types import Command
 
+from agent.brief import render_markdown, save_brief
 from agent.graph import build_graph
+from agent.schemas import MarketBrief
 
 
 def ask(prompt: str) -> str:
@@ -29,64 +33,18 @@ def run(role: str, location: str) -> dict:
     return result
 
 
-def print_analysis(a: dict) -> None:
-    print("\n--- Analysis ---")
-    c = a["counts"]
-    print(
-        f"Fetched {c['fetched']} | analysed {c['analysed']} | "
-        f"relevant {c['relevant']} | not analysed {c['unanalysed']}"
-    )
-    if a["status"] != "ok":
-        print("Insufficient data: no relevant postings were found.")
-        return
-
-    d = a["demand"]
-    print(
-        f"Recency: median age {d['median_age_days']} days, "
-        f"{d['posted_last_7_days']} in last 7 days, {d['posted_last_30_days']} in last 30 days"
-    )
-    print("Top employers:", ", ".join(f"{e['name']} ({e['postings']})" for e in d["top_employers"]))
-
-    comp = a["compensation"]
-    print(
-        f"Pay disclosed: {comp['postings_with_pay']} postings "
-        f"({comp['disclosure_rate']:.0%} of relevant)"
-    )
-    if comp["median"] is None:
-        print("No usable salary data.")
-    else:
-        print(
-            f"Salary per year ({comp['currency']}): median {comp['median']:,}"
-            + (f", middle 50% {comp['p25']:,} to {comp['p75']:,}" if comp["p25"] else "")
-        )
-
-    print(
-        f"Top skills (named in {a['postings_with_skills']} of "
-        f"{a['counts']['relevant']} relevant postings):"
-    )
-    for s in a["skills"][:10]:
-        print(f"  {s['skill']}: {s['postings']} postings ({s['share']:.0%})")
-
-
 if __name__ == "__main__":
     role = ask("Role: ")
     location = ask("Location: ")
     final_state = run(role, location)
 
-    print("\n--- Search plan ---")
-    print(final_state.get("search_plan"))
+    if final_state.get("brief"):
+        brief = MarketBrief.model_validate(final_state["brief"])
+        slug = re.sub(r"[^a-z0-9]+", "-", f"{role}-{location}".lower()).strip("-")
+        folder = save_brief(brief, Path("output") / slug)
+        print("\n" + render_markdown(brief))
+        print(f"Saved to {folder / 'brief.json'} and {folder / 'brief.md'}")
 
-    postings = final_state.get("postings", [])
-    print(f"\n--- Postings: {len(postings)} unique ---")
-    for p in postings[:5]:
-        print(f" - {p['title']} | {p['company']} | {p['location']}")
-
-    if final_state.get("merged_analysis"):
-        print_analysis(final_state["merged_analysis"])
-
-    print("\n--- Run notes ---")
-    for note in final_state.get("run_notes", []):
-        print(" -", note)
     if final_state.get("errors"):
         print("--- Errors ---")
         for err in final_state["errors"]:

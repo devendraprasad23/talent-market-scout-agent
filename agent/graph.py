@@ -11,6 +11,7 @@ from agent.nodes import (
     route_after_fetch,
     broaden_search,
     analyse,
+    write_brief,
 )
 from agent.state import AgentState
 
@@ -25,6 +26,7 @@ def build_graph():
     builder.add_node("fetch_postings", fetch_postings)
     builder.add_node("broaden_search", broaden_search)
     builder.add_node("analyse", analyse)
+    builder.add_node("write_brief", write_brief)
 
     builder.add_edge(START, "intake")
     builder.add_edge("intake", "check_clarity")
@@ -38,9 +40,14 @@ def build_graph():
     builder.add_conditional_edges(
         "fetch_postings",
         route_after_fetch,
-        {"broaden_search": "broaden_search", "analyse": "analyse"},
+        {
+            "fetch_postings": "fetch_postings",
+            "broaden_search": "broaden_search",
+            "analyse": "analyse",
+        },
     )
     builder.add_edge("broaden_search", "fetch_postings")
-    builder.add_edge("analyse", END)
+    builder.add_edge("analyse", "write_brief")
+    builder.add_edge("write_brief", END)
 
     return builder.compile(checkpointer=MemorySaver())
